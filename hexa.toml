@@ -1,0 +1,35 @@
+# hexa.toml — quota standalone package manifest
+#
+# Distribution target: hx install quota
+# Provenance: Claude Code multi-account session vault + login-OTP fetcher.
+#             OTP source = Postmark Inbound Messages API (mailbox in.dancinlab.org
+#             MX -> Postmark inbound); credentials via the `secret` CLI only.
+
+[package]
+name = "quota"
+version = "0.1.0"
+entry = "cli/quota.hexa"
+description = "Claude Code multi-account session vault — fetch the newest login OTP for a roster account (Postmark inbound scan) and save/switch per-account Claude Code credential sessions when one account's quota is exhausted. Credentials via the `secret` CLI; nothing in argv or logs."
+license = "MIT"
+authors = ["박민우 <nerve011235@gmail.com>"]
+repository = "https://github.com/dancinlab/quota"
+homepage = "https://github.com/dancinlab/quota"
+readme = "README.md"
+keywords = ["claude-code", "otp", "session-vault", "postmark", "multi-account", "hexa-family"]
+categories = ["command-line-utilities", "authentication"]
+
+[[bin]]
+name = "quota"
+path = "cli/quota.hexa"
+
+# ── Runtime dependencies (external CLIs invoked via exec()) ──
+# hexa has no native HTTP/JSON lib; the OTP path shells out. These must be on PATH.
+[runtime_deps]
+secret_cli = "dancinlab/secret — Keychain-backed credential store (token + roster source)"
+curl = "system — Postmark Inbound Messages API calls (server token passed via -K config, never argv)"
+python3 = "system — JSON parsing of Postmark API responses"
+
+# ── Secret-store keys this tool reads via `secret get` (documented for operators) ──
+# quota resolves these at runtime from the store; NO values live here.
+#   - inbound server token  : the postmark.dancinlab_server_token entry
+#   - account roster source : entries named like claude<n>.email  (n = 1..N)

@@ -1,0 +1,16 @@
+# hexa build artifacts
+*.o
+*.a
+*.so
+*.dylib
+/build/
+/target/
+hexa.lock
+
+# runtime state (never commit — holds session snapshots + audit log)
+.quota/
+/state/tmp/
+
+# editor / OS
+.DS_Store
+*.swp

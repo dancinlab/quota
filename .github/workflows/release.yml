@@ -1,0 +1,159 @@
+# ============================================================================
+# release — quota `hx install` integrity gate + native binaries + GitHub Release
+# ============================================================================
+# WHY (release-tag-ci · allgreen-promote):
+#   quota's primary setup path is `hx install quota` (clone + shim cli/quota.hexa;
+#   hexa is COMPILED — `hexa run` = compile-then-exec, cached). Every v* tag is
+#   verified by actually installing that tag with `hx install .` on ubuntu + macos
+#   and confirming `quota --help` dispatches. The GitHub Release publishes ONLY
+#   when both smokes are green (allgreen-promote).
+#
+#   hexa is a compiled language, so we ALSO ship ahead-of-time native binaries
+#   (`hexa build`) per target (darwin-arm64, linux-x86_64) as release assets for
+#   users who want a standalone binary without the toolchain.
+# ============================================================================
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to (re)verify + publish'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  install-smoke:
+    name: hx install smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install hexa toolchain (released binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/dancinlab/hexa-lang/main/install.sh)"
+          echo "$HOME/.hx/bin" >> "$GITHUB_PATH"
+
+      - name: hx install . — clone + shim cli/quota.hexa (canonical setup)
+        shell: bash
+        run: |
+          set -euo pipefail
+          hexa --version || true
+          hx install "$(pwd)" --as quota
+          command -v quota || { echo "::error::quota not on PATH after hx install"; exit 1; }
+
+      - name: Single-entry sanity — quota --help dispatches
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(quota --help 2>&1 || quota help 2>&1)"
+          nbytes=$(printf '%s' "$out" | wc -c | tr -d ' ')
+          printf '%s\n' "$out" | tail -20
+          if [ "$nbytes" -lt 16 ] || ! printf '%s' "$out" | grep -qiE 'quota|usage|code|session'; then
+            echo "::error::quota --help produced degenerate output ($nbytes bytes)"
+            exit 1
+          fi
+          echo "compile+dispatch reached ($nbytes bytes)"
+
+  github-release:
+    name: GitHub Release
+    needs: install-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve tag + extract release notes (top CHANGELOG entry)
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag="${GITHUB_REF_NAME}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          awk 'BEGIN{n=0} /^## /{n++} n==1{print} n==2{exit}' CHANGELOG.md > /tmp/notes.md 2>/dev/null || true
+          [ -s /tmp/notes.md ] || echo "quota release $tag" > /tmp/notes.md
+
+      - name: Create / update GitHub Release (install-smoke verified)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "quota $tag" --notes-file /tmp/notes.md
+          else
+            gh release create "$tag" --title "quota $tag" --notes-file /tmp/notes.md --verify-tag
+          fi
+
+  # ── ③ native binaries — AOT-compile per target + upload to the Release ──
+  # hexa is compiled: `hexa build` emits a standalone native binary. We attach
+  # one per target so users can grab a binary without installing the toolchain.
+  build-binaries:
+    name: native binary (${{ matrix.target }})
+    needs: github-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin-arm64
+          - os: ubuntu-latest
+            target: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install hexa toolchain (released binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/dancinlab/hexa-lang/main/install.sh)"
+          echo "$HOME/.hx/bin" >> "$GITHUB_PATH"
+
+      - name: hexa build — AOT native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="quota-${{ matrix.target }}"
+          hexa build cli/quota.hexa -o "$out"
+          file "$out" || true
+          ./"$out" --version
+          echo "ASSET=$out" >> "$GITHUB_ENV"
+
+      - name: Upload binary to the Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag="${GITHUB_REF_NAME}"
+          gh release upload "$tag" "$ASSET" --clobber

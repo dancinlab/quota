@@ -1,0 +1,494 @@
+#!hexa strict
+// quota/cli/quota.hexa — Claude Code multi-account session vault + login-OTP fetcher.
+//
+// Two jobs for a roster of Anthropic Claude accounts (claude1..N@in.dancinlab.org):
+//   1. OTP fetch  — pull the newest Claude login verification code (6-8 digit) that
+//                   just landed in an account's mailbox, via the Postmark Inbound
+//                   Messages API (mailbox in.dancinlab.org MX -> Postmark inbound).
+//   2. Session vault — save / switch / list per-account Claude Code credential
+//                   sessions (~/.claude/.credentials.json) so that when one account's
+//                   quota is exhausted you swap to another without re-logging-in.
+//
+// Credentials NEVER touch argv or logs: the Postmark server token is read from the
+// `secret` CLI inside a shell command-substitution and written straight into a
+// `curl -K` config file (header form) — it never enters this process's memory.
+//
+// hexa is a COMPILED language: `hexa run` = compile-then-exec, `hexa build` = AOT
+// native binary. All HTTP/JSON/shell work is done via the exec() builtin + json_parse.
+
+let VERSION = "0.1.0"
+
+// ── roster / source config (secret-store keys, not values) ──────────────
+let TOKEN_KEY = "postmark.dancinlab_server_token"   // Postmark inbound server token
+let ROSTER_KEY = "claude"                            // secret keys: claude<n>.email
+let ROSTER_MAX = 20                                  // probe claude1..20.email
+let FROM_HINT = "anthropic.com"                      // OTP sender substring
+let CODE_RE = "[0-9]{6,8}"                           // OTP shape (6-8 digits)
+
+// ── local state (one dir; vault holds credential snapshots) ─────────────
+let HOME = env("HOME")
+let QHOME = HOME + "/.quota"
+let VAULT = QHOME + "/vault"
+let LOG_PATH = QHOME + "/quota.log"
+let CLAUDE_CRED = HOME + "/.claude/.credentials.json"
+
+// ═══════════════════════════════════════════════════════ helpers
+
+fn shq(s: str) -> str { return "'" + s.replace("'", "'\\''") + "'" }
+
+// user args = everything after the entry .hexa (or after a leading -- run natively).
+fn user_args() -> [str] {
+    let raw = args()
+    let mut start = 1
+    let mut i = 0
+    while i < raw.len() {
+        if raw[i].ends_with(".hexa") { start = i + 1 }
+        i = i + 1
+    }
+    if start < raw.len() && raw[start] == "--" { start = start + 1 }
+    let mut out: [str] = []
+    let mut k = start
+    while k < raw.len() { out = out + [raw[k]]; k = k + 1 }
+    return out
+}
+
+fn has_flag(a: [str], flag: str) -> bool {
+    for x in a { if x == flag { return true } }
+    return false
+}
+
+// value after `--name` (empty if absent / no value).
+fn flag_val(a: [str], name: str, dflt: str) -> str {
+    let mut i = 0
+    while i < a.len() {
+        if a[i] == name && i + 1 < a.len() { return a[i + 1] }
+        i = i + 1
+    }
+    return dflt
+}
+
+// positional args only (drop --flag and its value).
+fn positional(a: [str]) -> [str] {
+    let mut out: [str] = []
+    let mut i = 0
+    while i < a.len() {
+        let x = a[i]
+        if x.starts_with("--") {
+            if x != "--json" && i + 1 < a.len() { i = i + 1 }
+        } else {
+            out = out + [x]
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn secret_get(key: str) -> str {
+    return exec("secret get " + shq(key) + " 2>/dev/null").trim()
+}
+
+fn now_iso() -> str { return exec("date -u '+%Y-%m-%dT%H:%M:%SZ'").trim() }
+
+fn log_event(line: str) {
+    exec("mkdir -p " + shq(QHOME) + " 2>/dev/null")
+    exec("printf '%s\\n' " + shq(line) + " >> " + shq(LOG_PATH) + " 2>/dev/null")
+}
+
+// extract the first 6-8 digit OTP from a blob of text ("" if none).
+fn extract_code(text: str) -> str {
+    if text.len() == 0 { return "" }
+    return exec("printf '%s' " + shq(text) + " | grep -oE " + shq(CODE_RE) + " | head -1").trim()
+}
+
+// ═══════════════════════════════════════════════════════ roster
+
+// [[index_str, email], ...] for every claude<n>.email present in the secret store.
+fn roster() -> [[str]] {
+    let mut out: [[str]] = []
+    let mut n = 1
+    while n <= ROSTER_MAX {
+        let email = secret_get(ROSTER_KEY + str(n) + ".email")
+        if email.len() > 0 { out = out + [[str(n), email]] }
+        n = n + 1
+    }
+    return out
+}
+
+fn roster_email(target: str) -> str {
+    let accs = roster()
+    for row in accs {
+        if row[0] == target { return row[1] }              // by index
+        if row[1].to_lower() == target.to_lower() { return row[1] }  // by email
+    }
+    return ""
+}
+
+// ═══════════════════════════════════════════════════════ Postmark scan
+
+// Write a `curl -K` config file carrying the server token as a header. The token is
+// pulled from `secret` inside the shell substitution and never enters this process.
+fn postmark_cfg() -> str {
+    let cfg = exec("mktemp").trim()
+    let cmd = "{ printf 'silent\\nshow-error\\nmax-time = 30\\n';"
+        + " printf 'header = \"X-Postmark-Server-Token: %s\"\\n' \"$(secret get " + shq(TOKEN_KEY) + " 2>/dev/null)\";"
+        + " printf 'header = \"Accept: application/json\"\\n'; } > " + shq(cfg)
+    exec(cmd)
+    return cfg
+}
+
+// One inbound-list page for a given status ("" | scheduled | failed) → parsed value.
+fn pm_list(cfg: str, status: str) -> str {
+    let mut url = "https://api.postmarkapp.com/messages/inbound?count=20&offset=0"
+    if status.len() > 0 { url = url + "&status=" + status }
+    return exec("curl -sS -K " + shq(cfg) + " " + shq(url))
+}
+
+// details body for one message (TextBody/HtmlBody live behind the details endpoint).
+fn pm_details_text(cfg: str, mid: str) -> str {
+    let url = "https://api.postmarkapp.com/messages/inbound/" + mid + "/details"
+    let resp = exec("curl -sS -K " + shq(cfg) + " " + shq(url))
+    let dj = json_parse(resp)
+    let mut body = ""
+    if map_contains_key(dj, "TextBody") { body = dj["TextBody"] }
+    if body.len() == 0 && map_contains_key(dj, "HtmlBody") { body = dj["HtmlBody"] }
+    return body
+}
+
+// Scan all three inbound states → rows for messages addressed to one of `emails`.
+// Each row: [index_or_dash, email, from, subject, code, messageId]. Newest first
+// (Postmark lists newest-first; we preserve list order and dedup by MessageID).
+fn scan(cfg: str, emails: [str], apply_from_hint: bool) -> [[str]] {
+    let mut rows: [[str]] = []
+    let mut seen: [str] = []
+    let states = ["", "scheduled", "failed"]
+    for st in states {
+        let resp = pm_list(cfg, st)
+        let j = json_parse(resp)
+        if map_contains_key(j, "ErrorCode") {
+            let ec = j["ErrorCode"]
+            if str(ec) != "0" {
+                eprintln("quota: Postmark inbound error " + str(ec))
+                return rows
+            }
+        }
+        if !map_contains_key(j, "InboundMessages") { continue }
+        let msgs = j["InboundMessages"]
+        let mut i = 0
+        while i < msgs.len() {
+            let m = msgs[i]
+            i = i + 1
+            let mid = m["MessageID"]
+            if has_flag(seen, mid) { continue }
+            seen = seen + [mid]
+            // to-address match against the roster subset
+            let mut to_line = ""
+            if map_contains_key(m, "ToFull") {
+                let tf = m["ToFull"]
+                let mut t = 0
+                while t < tf.len() { to_line = to_line + " " + tf[t]["Email"]; t = t + 1 }
+            }
+            if map_contains_key(m, "To") { to_line = to_line + " " + m["To"] }
+            let to_low = to_line.to_lower()
+            let mut email = ""
+            for e in emails { if to_low.contains(e.to_lower()) { email = e } }
+            if email.len() == 0 { continue }
+            let from = m["From"]
+            if apply_from_hint && !from.to_lower().contains(FROM_HINT) { continue }
+            let subject = m["Subject"]
+            let mut code = extract_code(subject)
+            if code.len() == 0 { code = extract_code(pm_details_text(cfg, mid)) }
+            let idx = index_for_email(email)
+            rows = rows + [[idx, email, from, subject, code, mid]]
+        }
+    }
+    return rows
+}
+
+fn index_for_email(email: str) -> str {
+    let accs = roster()
+    for row in accs { if row[1].to_lower() == email.to_lower() { return row[0] } }
+    return "-"
+}
+
+// ═══════════════════════════════════════════════════════ subcommands
+
+fn cmd_code(a: [str]) -> int {
+    let pos = positional(a)
+    if pos.len() < 1 {
+        eprintln("quota code: <n|email|login-url> required")
+        return 1
+    }
+    let target = resolve_target(pos[0])
+    let email = roster_email(target)
+    if email.len() == 0 {
+        eprintln("quota code: no roster account matches '" + pos[0] + "' — try `quota list`")
+        return 1
+    }
+    let wait_s = str_to_int(flag_val(a, "--wait", "0"))
+    let as_json = has_flag(a, "--json")
+    let cfg = postmark_cfg()
+
+    // The mailbox is dedicated per-account, so the To-address already scopes to the
+    // right account. from_hint (anthropic.com) is a SOFT preference, not a hard filter
+    // — any OTP addressed to this account is its login code even if the sender domain
+    // differs. We scan with the hint OFF, then prefer a hint-matching message.
+    // baseline (for --wait: only accept a message that arrives AFTER we start).
+    let mut baseline: [str] = []
+    if wait_s > 0 {
+        let pre = scan(cfg, [email], false)
+        for r in pre { baseline = baseline + [r[5]] }
+    }
+
+    let deadline = now_unix() + wait_s
+    let mut first = true
+    while first || now_unix() < deadline {
+        first = false
+        let rows = scan(cfg, [email], false)
+        // pass 1: prefer a from_hint match; pass 2: any coded message. Both newest-first.
+        let mut picks = ["hint", "any"]
+        for phase in picks {
+            for r in rows {
+                let is_fresh = wait_s == 0 || !has_flag(baseline, r[5])
+                let hint_ok = r[2].to_lower().contains(FROM_HINT)
+                if phase == "hint" && !hint_ok { continue }
+                if r[4].len() > 0 && is_fresh {
+                    exec("rm -f " + shq(cfg))
+                    log_event("{\"ts\":\"" + now_iso() + "\",\"verb\":\"code\",\"email\":\"" + email + "\",\"status\":\"ok\",\"message_id\":\"" + r[5] + "\"}")
+                    if as_json {
+                        println("{\"email\":\"" + email + "\",\"code\":\"" + r[4] + "\",\"subject\":\"" + r[3] + "\",\"from\":\"" + r[2] + "\",\"messageId\":\"" + r[5] + "\"}")
+                    } else {
+                        eprintln("quota code: " + email + " — \"" + r[3] + "\" (" + r[2] + ")")
+                        println(r[4])
+                    }
+                    return 0
+                }
+            }
+        }
+        if now_unix() >= deadline { break }
+        exec("sleep 5")
+    }
+    exec("rm -f " + shq(cfg))
+    log_event("{\"ts\":\"" + now_iso() + "\",\"verb\":\"code\",\"email\":\"" + email + "\",\"status\":\"none\"}")
+    eprintln("quota code: no matching OTP mail for " + email + " — widen or use --wait <sec>")
+    return 3
+}
+
+fn cmd_inbox(a: [str]) -> int {
+    let accs = roster()
+    if accs.len() == 0 { eprintln("quota inbox: roster empty (no claude<n>.email in secret)"); return 1 }
+    let mut emails: [str] = []
+    for row in accs { emails = emails + [row[1]] }
+    let as_json = has_flag(a, "--json")
+    let cfg = postmark_cfg()
+    let rows = scan(cfg, emails, false)
+    exec("rm -f " + shq(cfg))
+    if rows.len() == 0 {
+        eprintln("quota inbox: no recent mail to any of " + str(accs.len()) + " accounts")
+        return 3
+    }
+    if as_json {
+        let mut out = "["
+        let mut i = 0
+        while i < rows.len() {
+            let r = rows[i]
+            if i > 0 { out = out + "," }
+            out = out + "{\"index\":\"" + r[0] + "\",\"email\":\"" + r[1] + "\",\"code\":\"" + r[4] + "\",\"subject\":\"" + r[3] + "\"}"
+            i = i + 1
+        }
+        out = out + "]"
+        println(out)
+        return 0
+    }
+    eprintln("quota inbox — " + str(rows.len()) + " mail(s)")
+    println("  n     email                          code       from / subject")
+    for r in rows {
+        let code = r[4]
+        let mut cc = code
+        if cc.len() == 0 { cc = "-" }
+        println("  " + pad(r[0], 5) + " " + pad(r[1], 30) + " " + pad(cc, 10) + " " + slice_str(r[3], 44))
+    }
+    return 0
+}
+
+fn cmd_list(a: [str]) -> int {
+    let accs = roster()
+    let as_json = has_flag(a, "--json")
+    if as_json {
+        let mut out = "["
+        let mut i = 0
+        while i < accs.len() {
+            if i > 0 { out = out + "," }
+            out = out + "{\"index\":\"" + accs[i][0] + "\",\"email\":\"" + accs[i][1] + "\"}"
+            i = i + 1
+        }
+        println(out + "]")
+        return 0
+    }
+    eprintln("quota roster — " + str(accs.len()) + " account(s)")
+    for row in accs { println("  " + pad(row[0], 4) + " " + row[1] + saved_mark(row[0])) }
+    return 0
+}
+
+fn saved_mark(idx: str) -> str {
+    if file_exists(VAULT + "/" + idx + ".credentials.json") { return "   [saved]" }
+    return ""
+}
+
+// ── session vault ──────────────────────────────────────────────────────
+
+fn cmd_save(a: [str]) -> int {
+    let pos = positional(a)
+    if pos.len() < 1 { eprintln("quota save: <n> (roster index) required"); return 1 }
+    let idx = pos[0]
+    if roster_email(idx).len() == 0 { eprintln("quota save: '" + idx + "' not in roster"); return 1 }
+    if !file_exists(CLAUDE_CRED) {
+        eprintln("quota save: no live Claude session at " + CLAUDE_CRED + " — log in first")
+        return 2
+    }
+    exec("mkdir -p " + shq(VAULT))
+    let dst = VAULT + "/" + idx + ".credentials.json"
+    exec("cp -p " + shq(CLAUDE_CRED) + " " + shq(dst) + " && chmod 600 " + shq(dst))
+    log_event("{\"ts\":\"" + now_iso() + "\",\"verb\":\"save\",\"index\":\"" + idx + "\"}")
+    eprintln("quota save: live Claude session -> vault slot " + idx + " (" + roster_email(idx) + ")")
+    return 0
+}
+
+fn cmd_use(a: [str]) -> int {
+    let pos = positional(a)
+    if pos.len() < 1 { eprintln("quota use: <n> (roster index) required"); return 1 }
+    let idx = pos[0]
+    let src = VAULT + "/" + idx + ".credentials.json"
+    if !file_exists(src) {
+        eprintln("quota use: no saved session for slot " + idx + " — `quota save " + idx + "` first")
+        return 2
+    }
+    // backup the live session before overwriting (never destroy the current login).
+    if file_exists(CLAUDE_CRED) {
+        exec("cp -p " + shq(CLAUDE_CRED) + " " + shq(VAULT + "/.live-backup.credentials.json"))
+    }
+    exec("mkdir -p " + shq(HOME + "/.claude"))
+    exec("cp -p " + shq(src) + " " + shq(CLAUDE_CRED) + " && chmod 600 " + shq(CLAUDE_CRED))
+    log_event("{\"ts\":\"" + now_iso() + "\",\"verb\":\"use\",\"index\":\"" + idx + "\"}")
+    eprintln("quota use: vault slot " + idx + " (" + roster_email(idx) + ") -> live Claude session")
+    eprintln("  (previous live session backed up to " + VAULT + "/.live-backup.credentials.json)")
+    return 0
+}
+
+fn cmd_sessions(a: [str]) -> int {
+    let accs = roster()
+    let as_json = has_flag(a, "--json")
+    let mut saved: [[str]] = []
+    for row in accs {
+        if file_exists(VAULT + "/" + row[0] + ".credentials.json") { saved = saved + [row] }
+    }
+    if as_json {
+        let mut out = "["
+        let mut i = 0
+        while i < saved.len() {
+            if i > 0 { out = out + "," }
+            out = out + "{\"index\":\"" + saved[i][0] + "\",\"email\":\"" + saved[i][1] + "\"}"
+            i = i + 1
+        }
+        println(out + "]")
+        return 0
+    }
+    if saved.len() == 0 { eprintln("quota sessions: vault empty — `quota save <n>`"); return 0 }
+    eprintln("quota vault — " + str(saved.len() ) + " saved session(s)")
+    for row in saved { println("  " + pad(row[0], 4) + " " + row[1]) }
+    return 0
+}
+
+fn cmd_rm(a: [str]) -> int {
+    let pos = positional(a)
+    if pos.len() < 1 { eprintln("quota rm: <n> required"); return 1 }
+    let idx = pos[0]
+    let f = VAULT + "/" + idx + ".credentials.json"
+    if !file_exists(f) { eprintln("quota rm: no saved session for slot " + idx); return 1 }
+    exec("rm -f " + shq(f))
+    log_event("{\"ts\":\"" + now_iso() + "\",\"verb\":\"rm\",\"index\":\"" + idx + "\"}")
+    eprintln("quota rm: removed vault slot " + idx)
+    return 0
+}
+
+// ── login-url → account resolution ──────────────────────────────────────
+// A Claude Code / claude.ai login URL does not reliably carry the account, but
+// some carry a `login_hint=` / `email=` query param. Extract it if present;
+// otherwise treat the argument as an index/email verbatim.
+fn resolve_target(arg: str) -> str {
+    if !arg.starts_with("http") { return arg }
+    let hint = exec("printf '%s' " + shq(arg) + " | grep -oE '(login_hint|email|hint)=[^&]+' | head -1 | sed -E 's/^[^=]+=//;s/%40/@/'").trim()
+    if hint.len() > 0 { return hint }
+    return arg
+}
+
+// ═══════════════════════════════════════════════════════ small utils
+
+fn str_to_int(s: str) -> int {
+    let t = exec("printf '%s' " + shq(s) + " | grep -oE '^[0-9]+' | head -1").trim()
+    if t.len() == 0 { return 0 }
+    return int(t)
+}
+
+fn now_unix() -> int { return int(exec("date +%s").trim()) }
+
+fn file_exists(p: str) -> bool {
+    return exec("[ -f " + shq(p) + " ] && printf yes || printf no") == "yes"
+}
+
+fn pad(s: str, n: int) -> str {
+    let mut out = s
+    while out.len() < n { out = out + " " }
+    return out
+}
+
+fn slice_str(s: str, n: int) -> str {
+    if s.len() <= n { return s }
+    return s.substr(0, n)
+}
+
+// ═══════════════════════════════════════════════════════ help / main
+
+fn print_usage() {
+    println("quota " + VERSION + " — Claude Code multi-account session vault + login-OTP fetcher")
+    println("")
+    println("OTP:")
+    println("  quota code <n|email|login-url> [--wait <sec>] [--json]   newest login code for one account")
+    println("  quota inbox [--json]                                     scan ALL accounts (who got mail + code)")
+    println("  quota list [--json]                                      roster (index -> email · [saved] mark)")
+    println("")
+    println("Session vault (swap accounts when one hits its quota):")
+    println("  quota save <n>          snapshot the live Claude session -> vault slot n")
+    println("  quota use <n>           restore vault slot n as the live session (backs up the current one)")
+    println("  quota sessions [--json] list saved vault slots")
+    println("  quota rm <n>            delete a vault slot")
+    println("")
+    println("  quota --version | help")
+    println("")
+    println("Credentials come from the `secret` CLI (Postmark token key: " + TOKEN_KEY + ").")
+    println("Roster is derived from secret keys named " + ROSTER_KEY + "<n>.email. Nothing is printed or logged.")
+}
+
+fn main() {
+    let a = user_args()
+    if a.len() == 0 { print_usage(); return }
+    let sub = a[0]
+    let rest = tail(a)
+    if sub == "--version" || sub == "-v" { println("quota " + VERSION); return }
+    if sub == "help" || sub == "--help" || sub == "-h" { print_usage(); return }
+    if sub == "code" { exit(cmd_code(rest)) }
+    if sub == "inbox" { exit(cmd_inbox(rest)) }
+    if sub == "list" || sub == "ls" { exit(cmd_list(rest)) }
+    if sub == "save" { exit(cmd_save(rest)) }
+    if sub == "use" { exit(cmd_use(rest)) }
+    if sub == "sessions" { exit(cmd_sessions(rest)) }
+    if sub == "rm" { exit(cmd_rm(rest)) }
+    eprintln("quota: unknown command '" + sub + "' — run `quota help`")
+    exit(1)
+}
+
+fn tail(a: [str]) -> [str] {
+    let mut out: [str] = []
+    let mut i = 1
+    while i < a.len() { out = out + [a[i]]; i = i + 1 }
+    return out
+}

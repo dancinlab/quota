@@ -1,0 +1,49 @@
+#!hexa strict
+// tests/smoke.hexa — self-contained smoke test (no secret/network needed).
+// Exercises the CLI paths that require no credentials: --version, help, and the
+// unknown-command error. Exits non-zero on any failure so `hexa run` gates CI.
+//
+// Run: hexa run tests/smoke.hexa   (from repo root; exit 0 = all PASS)
+
+fn entry() -> str {
+    // repo-root relative; CI runs from the checkout root.
+    return "cli/quota.hexa"
+}
+
+fn expect_contains(label: str, got: str, want: str) -> bool {
+    if got.contains(want) {
+        println("  PASS " + label)
+        return true
+    }
+    println("  FAIL " + label + " — wanted substring: " + want)
+    println("    got: " + got.trim())
+    return false
+}
+
+fn main() {
+    let cli = entry()
+    let mut ok = true
+
+    let v = exec("hexa run --no-sentinel " + cli + " -- --version 2>/dev/null")
+    if !expect_contains("--version prints version", v, "quota 0.1.0") { ok = false }
+
+    let h = exec("hexa run --no-sentinel " + cli + " -- help 2>/dev/null")
+    if !expect_contains("help lists session vault", h, "Session vault") { ok = false }
+    if !expect_contains("help lists code verb", h, "quota code") { ok = false }
+
+    // unknown command must exit non-zero (error text on stderr).
+    let rc = exec("hexa run " + cli + " -- definitely-not-a-verb >/dev/null 2>&1; printf '%s' $?").trim()
+    if rc == "0" {
+        println("  FAIL unknown command should exit non-zero (got 0)")
+        ok = false
+    } else {
+        println("  PASS unknown command exits non-zero (" + rc + ")")
+    }
+
+    if ok {
+        println("__QUOTA_SMOKE__ PASS")
+        return
+    }
+    println("__QUOTA_SMOKE__ FAIL")
+    exit(1)
+}
