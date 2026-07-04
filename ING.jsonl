@@ -1,0 +1,1 @@
+{"kind":"work","id":"1","ts":"2026-07-04T14:24:25.184Z","text":"vault 10슬롯 계정별 세션 채우기 — 계정마다: Claude Code에 claude<n> 로그인(user) → quota code <n> OTP(me) → quota save <n>(me). save는 라이브 세션 복제라 배치 불가, 계정별 1회 로그인 필수. 진행: 1/10"}
